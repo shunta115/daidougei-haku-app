@@ -24,6 +24,9 @@ vi.mock('../src/platform/lib/api', () => ({
 }))
 vi.mock('../src/platform/lib/auth', () => ({ useAuth: () => ({ user: null }) }))
 vi.mock('../src/platform/lib/track', () => ({ useTrackView: vi.fn() }))
+vi.mock('../src/platform/lib/homeDiscoveryApi', () => ({
+  getHomeDiscovery: async () => ({ performers: await fake.search(''), appearances: [], schedules: [], recentLive: [], activityUnavailable: false }),
+}))
 
 import { FanHomeScreen } from '../src/platform/screens/FanHomeScreen'
 import { SearchScreen } from '../src/platform/screens/SearchScreen'
