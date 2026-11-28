@@ -8,13 +8,12 @@ import { PUBLIC_EVENT_META } from '../../festival/data/public/eventMeta'
 import {
   getFeaturedEvent,
   getTodayOfficialNavigator,
-  listEventLineup,
   listFollowedPerformers,
-  listLivePerformers,
   listOshiPerformers,
-  searchPerformers,
   type OfficialNavigator,
 } from '../lib/api'
+import { buildHomeDiscovery, isPublicHomePerformer, type HomeDiscoveryData, type HomeDiscoveryEntry } from '../lib/homeDiscovery'
+import { getHomeDiscovery } from '../lib/homeDiscoveryApi'
 import { useAuth } from '../lib/auth'
 import { useTrackView } from '../lib/track'
 import { useLang } from '../../i18n/LangProvider'
@@ -36,16 +35,31 @@ type FanHomeProps = {
   onOpenTitle?: () => void
 }
 
-function PerformerRail({ title, eyebrow, performers, onOpen, onWatch, onSeeAll }: {
+function activityLabel(entry: HomeDiscoveryEntry, { lang, t }: ReturnType<typeof useLang>) {
+  if (entry.reason === 'live') return t('homeLiveNow')
+  if (entry.reason === 'discover') return entry.performer.city || t('eventSeeProfile')
+  const key = entry.reason === 'appearance' ? 'homeAppearancePlan'
+    : entry.reason === 'schedule' ? 'homeLivePlan'
+    : entry.reason === 'recent-live' ? 'homeRecentLive' : 'homeRecentlyUpdated'
+  const time = entry.at ? Date.parse(entry.at) : Number.NaN
+  const date = Number.isFinite(time) ? new Intl.DateTimeFormat(lang === 'ja' ? 'ja-JP' : lang === 'en' ? 'en-US' : 'zh-TW', {
+    month: 'numeric', day: 'numeric',
+    ...(entry.reason === 'appearance' || entry.reason === 'schedule' ? { hour: '2-digit', minute: '2-digit' } as const : {}),
+  }).format(time) : ''
+  return date ? `${t(key)} · ${date}` : t(key)
+}
+
+function PerformerRail({ title, eyebrow, entries, onOpen, onWatch, onSeeAll }: {
   title: string
   eyebrow: string
-  performers: Performer[]
+  entries: HomeDiscoveryEntry[]
   onOpen: (id: string) => void
   onWatch: (id: string) => void
   onSeeAll: () => void
 }) {
-  const { t } = useLang()
-  if (performers.length === 0) return null
+  const language = useLang()
+  const { t } = language
+  if (entries.length === 0) return null
   return (
     <section className="pl-cinema-section" aria-label={title}>
       <header className="pl-cinema-section__head">
@@ -53,16 +67,19 @@ function PerformerRail({ title, eyebrow, performers, onOpen, onWatch, onSeeAll }
         <button type="button" onClick={onSeeAll}>{t('seeAll')} <ChevronRight size={15} /></button>
       </header>
       <div className="pl-cinema-rail" role="list">
-        {performers.map((performer) => (
-          <article key={performer.id} className="pl-cinema-card" role="listitem">
-            <button type="button" className="pl-cinema-card__media" onClick={() => (performer.is_live ? onWatch(performer.id) : onOpen(performer.id))} aria-label={t('watchPerson', { name: performer.stage_name })}>
-              {performer.photo_url ? <img src={performer.photo_url} alt="" loading="lazy" /> : <span>{performer.stage_name.slice(0, 2)}</span>}
-              <span className="pl-cinema-card__shade" aria-hidden="true" />
-              {performer.is_live ? <em><Radio size={12} /> LIVE</em> : null}
-              <span className="pl-cinema-card__copy"><strong>{performer.stage_name}</strong><small>{performer.genre || 'Performance'}</small><small>{performer.is_live ? t('watchFree') : performer.city || t('eventSeeProfile')}</small></span>
-            </button>
-          </article>
-        ))}
+        {entries.slice(0, 10).map((entry) => {
+          const performer = entry.performer
+          return (
+            <article key={performer.id} className="pl-cinema-card" role="listitem">
+              <button type="button" className="pl-cinema-card__media" onClick={() => (entry.reason === 'live' ? onWatch(performer.id) : onOpen(performer.id))} aria-label={entry.reason === 'live' ? t('homeWatchNamed', { name: performer.stage_name }) : `${performer.stage_name} · ${t('eventSeeProfile')}`}>
+                {performer.photo_url ? <img src={performer.photo_url} alt="" loading="lazy" /> : <span>{performer.stage_name.slice(0, 2)}</span>}
+                <span className="pl-cinema-card__shade" aria-hidden="true" />
+                {entry.reason === 'live' ? <em><Radio size={12} /> LIVE</em> : null}
+                <span className="pl-cinema-card__copy"><strong>{performer.stage_name}</strong><small>{performer.genre || 'Performance'}</small><small className="pl-cinema-card__activity">{activityLabel(entry, language)}</small></span>
+              </button>
+            </article>
+          )
+        })}
       </div>
     </section>
   )
@@ -104,55 +121,63 @@ function OfficialNavigatorCard({ navigator, onOpen, onWatch, onTip }: {
 
 export function FanHomeScreen({ onOpenPerformer, onWatchLive, onOpenSearch, onOpenLiveList, onOpenMap, onOpenEvent, onOpenNotifications, onTip, onPerformerLive, onPerformerSchedule, onPerformerDesk, onOpenTitle }: FanHomeProps) {
   const { user } = useAuth()
-  const { t } = useLang()
+  const language = useLang()
+  const { t } = language
   useTrackView('home_view')
-  const [live, setLive] = useState<Performer[]>([])
-  const [roster, setRoster] = useState<Performer[]>([])
+  const [discovery, setDiscovery] = useState<HomeDiscoveryData>({ performers: [], appearances: [], schedules: [], recentLive: [], activityUnavailable: false })
   const [followed, setFollowed] = useState<Performer[]>([])
   const [loading, setLoading] = useState(true)
-  const [error, setError] = useState<string | null>(null)
+  const [error, setError] = useState(false)
   const [navigator, setNavigator] = useState<OfficialNavigator | null>(null)
   const [eventLabel, setEventLabel] = useState({ date: PUBLIC_EVENT_META.dateLabel, place: PUBLIC_EVENT_META.placeLabel, slug: 'award-winning-performers-2026' })
 
   useEffect(() => {
     let cancelled = false
+    let inFlight = false
+    setFollowed([])
     const load = async () => {
-      const [liveRows, allRows, event] = await Promise.all([listLivePerformers(), searchPerformers(''), getFeaturedEvent()])
-      if (cancelled) return
-      if (event) {
-        setEventLabel({ date: event.date_label, place: event.place_label, slug: event.slug })
-        const [lineup, officialNavigator] = await Promise.all([
-          listEventLineup(event.id).catch((): string[] => []),
-          getTodayOfficialNavigator(event.id).catch(() => null),
+      if (inFlight) return
+      inFlight = true
+      try {
+        const [data, event, follows] = await Promise.all([
+          getHomeDiscovery(),
+          getFeaturedEvent().catch(() => null),
+          user ? listOshiPerformers(user.id).catch(() => []).then((favorites) => favorites.length ? favorites : listFollowedPerformers(user.id).catch(() => [])) : Promise.resolve([]),
         ])
-        if (!cancelled) setRoster(lineup.length ? allRows.filter((p) => lineup.includes(p.id)) : allRows)
-        if (!cancelled) setNavigator(officialNavigator)
-      } else { setRoster(allRows); setNavigator(null) }
-      setLive(liveRows)
-      if (user) {
-        const favorites = await listOshiPerformers(user.id).catch(() => [])
-        const follows = favorites.length ? favorites : await listFollowedPerformers(user.id).catch(() => [])
-        if (!cancelled) setFollowed(follows)
-      } else setFollowed([])
-      setError(null)
+        if (cancelled) return
+        setDiscovery(data)
+        setFollowed(follows.filter(isPublicHomePerformer))
+        setError(false)
+        if (event) setEventLabel({ date: event.date_label, place: event.place_label, slug: event.slug })
+        const officialNavigator = event ? await getTodayOfficialNavigator(event.id).catch(() => null) : null
+        if (!cancelled) setNavigator(officialNavigator && isPublicHomePerformer(officialNavigator.performer) ? officialNavigator : null)
+      } catch {
+        if (!cancelled) setError(true)
+      } finally {
+        inFlight = false
+        if (!cancelled) setLoading(false)
+      }
     }
     void load()
-      .catch(() => setError(t('homeLoadError')))
-      .finally(() => { if (!cancelled) setLoading(false) })
-    const timer = window.setInterval(() => void load().catch(() => undefined), 12000)
-    return () => { cancelled = true; window.clearInterval(timer) }
-  }, [t, user])
+    const refresh = () => { if (!document.hidden) void load() }
+    const timer = window.setInterval(refresh, 30_000)
+    window.addEventListener('focus', refresh)
+    document.addEventListener('visibilitychange', refresh)
+    return () => {
+      cancelled = true
+      window.clearInterval(timer)
+      window.removeEventListener('focus', refresh)
+      document.removeEventListener('visibilitychange', refresh)
+    }
+  }, [user?.id])
 
-  const hero = live[0] ?? followed[0] ?? roster[0] ?? null
-  const recommendations = useMemo(() => {
-    const seen = new Set<string>()
-    return [...live, ...roster].filter((performer) => {
-      if (seen.has(performer.id)) return false
-      seen.add(performer.id)
-      return true
-    }).slice(0, 10)
-  }, [live, roster])
-  const upcoming = useMemo(() => roster.filter((performer) => !performer.is_live).slice(0, 8), [roster])
+  const home = useMemo(() => buildHomeDiscovery(discovery), [discovery])
+  const heroEntry = home.hero
+  const hero = heroEntry?.performer ?? null
+  const followedEntries = useMemo(() => {
+    const ids = new Set(followed.map((performer) => performer.id))
+    return home.ranked.filter((entry) => ids.has(entry.performer.id))
+  }, [home, followed])
 
   return (
     <main className="pl-experience pl-home-v7">
@@ -167,8 +192,8 @@ export function FanHomeScreen({ onOpenPerformer, onWatchLive, onOpenSearch, onOp
       <GlobalMessageBar />
 
       <nav className="pl-home-v7__channels" aria-label={t('homeChannels')}>
-        <button type="button" data-active="true" onClick={onOpenLiveList}>{t('navLive')}</button>
-        <button type="button" onClick={onOpenSearch}>{t('homeRecommend')}</button>
+        <button type="button" onClick={onOpenLiveList}>{t('navLive')}</button>
+        <button type="button" data-active="true" onClick={onOpenSearch}>{t('homeRecommend')}</button>
         <button type="button" onClick={onOpenMap}>{t('homeNear')}</button>
         <button type="button" onClick={onOpenSearch}>{t('homeNew')}</button>
       </nav>
@@ -177,19 +202,19 @@ export function FanHomeScreen({ onOpenPerformer, onWatchLive, onOpenSearch, onOp
         <section className="pl-cinema-hero pl-cinema-hero--loading" aria-label={t('homeLoading')} aria-busy="true">
           <div className="pl-cinema-hero__skeleton" aria-hidden="true"><span /><span /><span /></div>
         </section>
-      ) : hero ? (
+      ) : hero && heroEntry ? (
         <section className={`pl-cinema-hero${hero.is_live ? ' pl-cinema-hero--live' : ''}`} style={{ '--hero-image': hero.photo_url ? `url(${hero.photo_url})` : 'none' } as CSSProperties} aria-labelledby="pl-home-hero-title">
           <div className="pl-cinema-hero__ambient" aria-hidden="true" />
           <div className="pl-cinema-hero__media" aria-hidden="true">{!hero.photo_url ? <span>{hero.stage_name.slice(0, 2)}</span> : null}</div>
           <div className="pl-cinema-hero__scrim" aria-hidden="true" />
           <div className="pl-cinema-hero__content">
             <h1 className="pl-sr-only">{hero.stage_name}</h1>
-            <div className="pl-cinema-hero__status"><span /> {hero.is_live ? 'LIVE' : 'FEATURED'}</div>
-            <h2 id="pl-home-hero-title">{t('homeHero1')}<br />{t('homeHero2')}</h2>
-            <button type="button" className="pl-cinema-hero__play" onClick={() => (hero.is_live ? onWatchLive(hero.id) : onOpenLiveList())} aria-label={hero.is_live ? t('homeWatchNamed', { name: hero.stage_name }) : t('homeFindLive')}><Play size={24} fill="currentColor" /></button>
+            <div className="pl-cinema-hero__status">{hero.is_live ? <span /> : null} {activityLabel(heroEntry, language)}</div>
+            <h2 id="pl-home-hero-title">{hero.stage_name}</h2>
+            <button type="button" className="pl-cinema-hero__play" onClick={() => (hero.is_live ? onWatchLive(hero.id) : onOpenPerformer(hero.id))} aria-label={hero.is_live ? t('homeWatchNamed', { name: hero.stage_name }) : `${hero.stage_name} · ${t('eventSeeProfile')}`}>{hero.is_live ? <Play size={24} fill="currentColor" /> : <ChevronRight size={24} />}</button>
             <div className="pl-cinema-hero__live-meta">
-              <div className="pl-cinema-hero__avatars" aria-hidden="true">{(live.length ? live : recommendations).slice(0, 3).map((performer) => <span key={performer.id}>{performer.photo_url ? <img src={performer.photo_url} alt="" /> : performer.stage_name.slice(0, 1)}</span>)}</div>
-              <p><strong>{live.length > 0 ? t('homeLiveCount', { n: live.length }) : t('homeNextLive')}</strong><small>{hero.stage_name} · {hero.genre || 'Performance'}</small></p>
+              <div className="pl-cinema-hero__avatars" aria-hidden="true">{home.ranked.slice(0, 3).map(({ performer }) => <span key={performer.id}>{performer.photo_url ? <img src={performer.photo_url} alt="" /> : performer.stage_name.slice(0, 1)}</span>)}</div>
+              <p><strong>{home.live.length > 0 ? t('homeLiveCount', { n: home.live.length }) : t('eventSeeProfile')}</strong><small>{hero.genre || 'Performance'} · {hero.city}</small></p>
               <ChevronRight size={18} />
             </div>
           </div>
@@ -201,10 +226,12 @@ export function FanHomeScreen({ onOpenPerformer, onWatchLive, onOpenSearch, onOp
         </section>
       )}
 
-      <PerformerRail title={t('homeFeatured')} eyebrow="FEATURED" performers={recommendations} onOpen={onOpenPerformer} onWatch={onWatchLive} onSeeAll={onOpenSearch} />
+      <PerformerRail title={t('homeLiveNow')} eyebrow="LIVE NOW" entries={home.live} onOpen={onOpenPerformer} onWatch={onWatchLive} onSeeAll={onOpenLiveList} />
+      <PerformerRail title={t('homeUpcoming')} eyebrow="UP NEXT" entries={home.upcoming} onOpen={onOpenPerformer} onWatch={onWatchLive} onSeeAll={onOpenMap} />
+      <PerformerRail title={t('homeActive')} eyebrow="ACTIVE" entries={home.active} onOpen={onOpenPerformer} onWatch={onWatchLive} onSeeAll={onOpenSearch} />
       {navigator ? <OfficialNavigatorCard navigator={navigator} onOpen={onOpenPerformer} onWatch={onWatchLive} onTip={onTip} /> : null}
-      <PerformerRail title={t('homeFollowingRail')} eyebrow="YOUR PEOPLE" performers={followed} onOpen={onOpenPerformer} onWatch={onWatchLive} onSeeAll={onOpenSearch} />
-      <PerformerRail title={t('homeUpcoming')} eyebrow="UP NEXT" performers={upcoming} onOpen={onOpenPerformer} onWatch={onWatchLive} onSeeAll={onOpenMap} />
+      <PerformerRail title={t('homeFollowingRail')} eyebrow="YOUR PEOPLE" entries={followedEntries} onOpen={onOpenPerformer} onWatch={onWatchLive} onSeeAll={onOpenSearch} />
+      <PerformerRail title={t('homeDiscoverPerformers')} eyebrow="DISCOVER" entries={home.discover} onOpen={onOpenPerformer} onWatch={onWatchLive} onSeeAll={onOpenSearch} />
 
       {onPerformerLive && onPerformerSchedule && onPerformerDesk ? (
         <section className="pl-performer-desk" aria-label={t('performerDeskTitle')}>
@@ -237,7 +264,7 @@ export function FanHomeScreen({ onOpenPerformer, onWatchLive, onOpenSearch, onOp
           {t('homeMapCta')} <ArrowRight size={17} />
         </button>
       </section>
-      {error ? <p className="pl-error" role="status">{error}</p> : null}
+      {error || discovery.activityUnavailable ? <p className="pl-error" role="status">{t(error ? 'homeLoadError' : 'homeActivityLoadError')}</p> : null}
     </main>
   )
 }
